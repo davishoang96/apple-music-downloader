@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"main/utils/ampapi"
@@ -1867,6 +1868,297 @@ func writeMP4Tags(track *task.Track, lrc string) error {
 	return nil
 }
 
+// ==================== SERVER / API ====================
+
+// Job represents a queued or completed download task.
+type Job struct {
+	ID        string          `json:"id"`
+	URL       string          `json:"url"`
+	Status    string          `json:"status"` // queued, running, done, error
+	Message   string          `json:"message,omitempty"`
+	Tracks    []AddedTrack    `json:"tracks,omitempty"`
+	Counter   structs.Counter `json:"counter"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
+	Atmos     bool            `json:"atmos"`
+	Aac       bool            `json:"aac"`
+	Song      bool            `json:"song"`
+	AacType   string          `json:"aac_type,omitempty"`
+}
+
+var (
+	serverJobs   = make(map[string]*Job)
+	serverJobsMu sync.Mutex
+	serverQueue  = make(chan *Job, 100)
+	serverToken  string
+)
+
+func generateJobID() string {
+	return fmt.Sprintf("%d", time.Now().UnixNano())
+}
+
+func processJob(job *Job) {
+	dl_atmos = job.Atmos
+	dl_aac = job.Aac
+	dl_song = job.Song
+	if job.AacType != "" {
+		Config.AacType = job.AacType
+		*aac_type = job.AacType
+	}
+	counter = structs.Counter{}
+	AddedTracks = nil
+	okDict = make(map[string][]int)
+
+	token := serverToken
+	urlRaw := job.URL
+
+	var err error
+	if strings.Contains(urlRaw, "/music-video/") {
+		if len(Config.MediaUserToken) <= 50 {
+			job.Message = "media-user-token not set, skipping MV"
+			return
+		}
+		storefront, albumId := checkUrlMv(urlRaw)
+		mvSaveDir := Config.MVSaveFolder
+		err = mvDownloader(albumId, mvSaveDir, token, storefront, Config.MediaUserToken, nil)
+	} else if strings.Contains(urlRaw, "/song/") {
+		storefront, songId := checkUrlSong(urlRaw)
+		if storefront == "" || songId == "" {
+			job.Message = "invalid song URL"
+			return
+		}
+		err = ripSong(songId, token, storefront, Config.MediaUserToken)
+	} else if strings.Contains(urlRaw, "/album/") {
+		parse, parseErr := url.Parse(urlRaw)
+		if parseErr != nil {
+			job.Message = fmt.Sprintf("invalid URL: %v", parseErr)
+			return
+		}
+		urlArg_i := parse.Query().Get("i")
+		if urlArg_i != "" {
+			dl_song = true
+		}
+		storefront, albumId := checkUrl(urlRaw)
+		err = ripAlbum(albumId, token, storefront, Config.MediaUserToken, urlArg_i)
+	} else if strings.Contains(urlRaw, "/playlist/") {
+		storefront, playlistId := checkUrlPlaylist(urlRaw)
+		err = ripPlaylist(playlistId, token, storefront, Config.MediaUserToken)
+	} else if strings.Contains(urlRaw, "/station/") {
+		if len(Config.MediaUserToken) <= 50 {
+			job.Message = "media-user-token not set, skipping station"
+			return
+		}
+		storefront, stationId := checkUrlStation(urlRaw)
+		err = ripStation(stationId, token, storefront, Config.MediaUserToken)
+	} else {
+		job.Message = "unrecognized URL type"
+		return
+	}
+	if err != nil {
+		job.Message = err.Error()
+	}
+}
+
+func jobWorker() {
+	for job := range serverQueue {
+		serverJobsMu.Lock()
+		job.Status = "running"
+		job.UpdatedAt = time.Now()
+		serverJobsMu.Unlock()
+
+		processJob(job)
+
+		serverJobsMu.Lock()
+		if counter.Error > 0 || job.Message != "" {
+			job.Status = "error"
+		} else {
+			job.Status = "done"
+		}
+		job.Tracks = append([]AddedTrack(nil), AddedTracks...)
+		job.Counter = counter
+		job.UpdatedAt = time.Now()
+		serverJobsMu.Unlock()
+	}
+}
+
+func writeJSON(w http.ResponseWriter, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+func handleDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		URL     string `json:"url"`
+		Atmos   bool   `json:"atmos"`
+		Aac     bool   `json:"aac"`
+		Song    bool   `json:"song"`
+		AacType string `json:"aac_type"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
+		return
+	}
+	if req.URL == "" {
+		http.Error(w, `{"error":"url is required"}`, http.StatusBadRequest)
+		return
+	}
+	job := &Job{
+		ID:        generateJobID(),
+		URL:       req.URL,
+		Status:    "queued",
+		Atmos:     req.Atmos,
+		Aac:       req.Aac,
+		Song:      req.Song,
+		AacType:   req.AacType,
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+	serverJobsMu.Lock()
+	serverJobs[job.ID] = job
+	serverJobsMu.Unlock()
+	serverQueue <- job
+	writeJSON(w, map[string]string{"job_id": job.ID, "status": job.Status})
+}
+
+func handleJobs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	serverJobsMu.Lock()
+	list := make([]*Job, 0, len(serverJobs))
+	for _, j := range serverJobs {
+		list = append(list, j)
+	}
+	serverJobsMu.Unlock()
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].CreatedAt.Before(list[j].CreatedAt)
+	})
+	writeJSON(w, list)
+}
+
+func handleJob(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/jobs/")
+	serverJobsMu.Lock()
+	job, ok := serverJobs[id]
+	serverJobsMu.Unlock()
+	if !ok {
+		http.Error(w, `{"error":"job not found"}`, http.StatusNotFound)
+		return
+	}
+	writeJSON(w, job)
+}
+
+func handleServerStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	serverJobsMu.Lock()
+	total := len(serverJobs)
+	queued, running, done, errCount := 0, 0, 0, 0
+	for _, j := range serverJobs {
+		switch j.Status {
+		case "queued":
+			queued++
+		case "running":
+			running++
+		case "done":
+			done++
+		case "error":
+			errCount++
+		}
+	}
+	serverJobsMu.Unlock()
+	writeJSON(w, map[string]int{
+		"total":   total,
+		"queued":  queued,
+		"running": running,
+		"done":    done,
+		"error":   errCount,
+	})
+}
+
+func handleConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, Config)
+	case http.MethodPost:
+		var newConfig structs.ConfigSet
+		if err := json.NewDecoder(r.Body).Decode(&newConfig); err != nil {
+			http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
+			return
+		}
+		data, err := yaml.Marshal(newConfig)
+		if err != nil {
+			http.Error(w, fmt.Sprintf(`{"error":"%v"}`, err), http.StatusInternalServerError)
+			return
+		}
+		if err := os.WriteFile("config.yaml", data, 0644); err != nil {
+			http.Error(w, fmt.Sprintf(`{"error":"%v"}`, err), http.StatusInternalServerError)
+			return
+		}
+		Config = newConfig
+		writeJSON(w, map[string]string{"status": "ok"})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func startServer(addr string, token string) {
+	serverToken = token
+	go jobWorker()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/download", handleDownload)
+	mux.HandleFunc("/api/jobs", handleJobs)
+	mux.HandleFunc("/api/jobs/", handleJob)
+	mux.HandleFunc("/api/status", handleServerStatus)
+	mux.HandleFunc("/api/config", handleConfig)
+
+	// Serve UI static files from ui/dist if it exists
+	uiDist := "ui/dist"
+	if _, err := os.Stat(uiDist); err == nil {
+		fs := http.FileServer(http.Dir(uiDist))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			path := filepath.Join(uiDist, filepath.Clean(r.URL.Path))
+			if _, err := os.Stat(path); os.IsNotExist(err) {
+				http.ServeFile(w, r, filepath.Join(uiDist, "index.html"))
+				return
+			}
+			fs.ServeHTTP(w, r)
+		})
+		fmt.Printf("Serving UI from %s\n", uiDist)
+	}
+
+	fmt.Printf("Server listening on %s\n", addr)
+	if err := http.ListenAndServe(addr, corsMiddleware(mux)); err != nil {
+		fmt.Println("Server error:", err)
+	}
+}
+
+// ======================================================
+
 func main() {
 	err := loadConfig()
 	if err != nil {
@@ -1896,6 +2188,10 @@ func main() {
 	aac_type = pflag.String("aac-type", Config.AacType, "Select AAC type, aac aac-binaural aac-downmix")
 	mv_audio_type = pflag.String("mv-audio-type", Config.MVAudioType, "Select MV audio type, atmos ac3 aac")
 	mv_max = pflag.Int("mv-max", Config.MVMax, "Specify the max quality for download MV")
+	var server_mode bool
+	var server_port string
+	pflag.BoolVar(&server_mode, "server", false, "Start HTTP API server")
+	pflag.StringVar(&server_port, "port", "8080", "HTTP API server port")
 
 	pflag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [options] [url1 url2 ...]\n", "[main | main.exe | go run main.go]")
@@ -1910,6 +2206,11 @@ func main() {
 	Config.AacType = *aac_type
 	Config.MVAudioType = *mv_audio_type
 	Config.MVMax = *mv_max
+
+	if server_mode {
+		startServer(":"+server_port, token)
+		return
+	}
 
 	args := pflag.Args()
 
